@@ -68,6 +68,11 @@ type Config struct {
 	// DVBandwidth is the channel width in MHz passed to hdpump. Australian
 	// DVB-T is 7 MHz everywhere the box is sold.
 	DVBandwidth int `json:"dv_bandwidth"`
+	// SignalSweepMinutes is how often the reception canary samples every
+	// multiplex on the last tuner slot (0 disables it). A sweep takes about a
+	// second per mux and is skipped while a viewer holds that slot, so the cost
+	// is one tuner that is idle anyway.
+	SignalSweepMinutes int `json:"signal_sweep_minutes"`
 	// MaxStreamHours ends a stream that has been open this long, so a viewer
 	// left on (or a client that never disconnects) cannot fill the PVR over a
 	// weekend: one stream writes ~14 GB/h. 0 disables the limit.
@@ -116,6 +121,9 @@ func defaultConfig() Config {
 		StreamSource: "recorder",
 		HdpumpURL:    "http://127.0.0.1:9990",
 		DVBandwidth:  7,
+		// 15 minutes is the compromise between a useful "is it getting worse"
+		// trace and a tuner that is busy when someone wants to watch.
+		SignalSweepMinutes: 15,
 		RadioNames:        append([]string(nil), defaultRadioNames...),
 	}
 }
@@ -161,6 +169,9 @@ func (c Config) validate() error {
 	}
 	if c.LogKeep < 1 || c.LogKeep > 20 {
 		return fmt.Errorf("log_keep %d out of range 1..20", c.LogKeep)
+	}
+	if c.SignalSweepMinutes < 0 || c.SignalSweepMinutes > 1440 {
+		return fmt.Errorf("signal_sweep_minutes %d out of range 0..1440", c.SignalSweepMinutes)
 	}
 	if c.GuideOffset < 0 || c.GuideOffset > 10000 {
 		return fmt.Errorf("guide_offset %d out of range 0..10000", c.GuideOffset)

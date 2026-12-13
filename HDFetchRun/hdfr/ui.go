@@ -19,7 +19,11 @@ import (
 //go:embed assets/ui.html
 var uiIndex []byte
 
-func startUI(hd *hdhr, log *Logger, started time.Time) {
+// startUI serves the LAN admin page on its own port. sig is the reception
+// sampler: the page reads it over this listener rather than the tuner's, because
+// a cross-port fetch from a page served here needs CORS headers the tuner port
+// does not send.
+func startUI(hd *hdhr, log *Logger, started time.Time, sig *signalStore) {
 	port := hd.cfg().UIPort
 	if port == 0 {
 		port = 8081
@@ -40,6 +44,14 @@ func startUI(hd *hdhr, log *Logger, started time.Time) {
 	})
 	mux.HandleFunc("/api/ui/state", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, hd.uiState(started))
+	})
+	mux.HandleFunc("/api/ui/signal", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("sweep") != "" {
+			go sig.SweepNow()
+			writeJSON(w, map[string]any{"started": true})
+			return
+		}
+		writeJSON(w, sig.Snapshot())
 	})
 	mux.HandleFunc("/api/ui/lcn", func(w http.ResponseWriter, r *http.Request) {
 		hd.handleUILCN(w, r)

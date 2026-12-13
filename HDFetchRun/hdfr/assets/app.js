@@ -36,6 +36,7 @@
   var mode = "boot";          // boot | live | menu | confirm | scan | error
   var menuSel = 0;
   var daemon = {};
+  var sig = null, sigAt = 0;      /* last /api/signal document and when it landed */
   var osdTimer = null;
   var scanState = null;
   var lastKey = 0, lastKeyAt = 0;
@@ -221,7 +222,7 @@
   /* Pages are data, not markup: a new page is a name in TABS and a branch in
      buildMenu. LEFT/RIGHT changes page, UP/DOWN moves inside it, OK activates,
      Back closes - the same remote grammar the single-column menu used. */
-  var TABS = ["Status", "Setup"];
+  var TABS = ["Status", "Signal", "Setup"];
   var tabIdx = 0;
 
   /* The vendor's name is not ours to advertise: drop the brand if a config still
@@ -342,6 +343,135 @@
     return wrap;
   }
 
+  /* ---------- signal (reception) --------------------------------------- */
+
+  /* The canary samples every multiplex through the pump on the last tuner slot,
+     so these numbers exist whether or not anything is being watched. Strength is
+     0-1000 (not percent) and quality saturates at 1000 while a mux is locked -
+     the bar is strength, the number beside it is quality, and a tuned mux shows
+     the live stream's own reading instead, marked by its border. */
+
+  function sigStrength(v) {
+    if (v === undefined || v === null || v < 0) { return null; }
+    return Math.max(0, Math.min(1000, v));
+  }
+
+  function sigBar(v) {
+    var bar = el("div", "sbar");
+    var fill = el("div", "sfill");
+    var s = sigStrength(v);
+    fill.style.width = s === null ? "0" : (s / 10).toFixed(1) + "%";
+    if (s === null) { fill.className = "sfill none"; }
+    else if (s < 400) { fill.className = "sfill low"; }
+    bar.appendChild(fill);
+    return bar;
+  }
+
+  function sigAge(t) {
+    if (!t) { return "no sample yet"; }
+    var d = Math.floor(new Date().getTime() / 1000) - t;
+    if (d < 90) { return "just now"; }
+    if (d < 5400) { return Math.round(d / 60) + " min ago"; }
+    return Math.round(d / 3600) + " h ago";
+  }
+
+  /* A live stream's own pump reading is fresher than the last sweep, so the row
+     for a tuned multiplex shows that instead. */
+  function sigLive(freq) {
+    var pump = daemon.pump || [];
+    for (var i = 0; i < pump.length; i++) {
+      if (pump[i].freq === freq && pump[i].lock === 1) { return pump[i]; }
+    }
+    return null;
+  }
+
+  function fetchSignal() {
+    var x = new XMLHttpRequest();
+    x.open("GET", "/api/signal", true);
+    x.timeout = 6000;
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4 || x.status !== 200) { return; }
+      try { sig = JSON.parse(x.responseText); } catch (e) { return; }
+      sigAt = new Date().getTime();
+      if (mode === "menu" && tabIdx === 1) { buildMenu(); }
+    };
+    x.send();
+  }
+
+  function sweepNow() {
+    hideMsg();
+    var x = new XMLHttpRequest();
+    x.open("GET", "/api/signal?sweep=1", true);
+    x.timeout = 6000;
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) { return; }
+      /* One sweep is about a second per multiplex; poll once after that rather
+         than pretending the sample is immediate. */
+      setTimeout(fetchSignal, 9000);
+    };
+    x.send();
+    log("signal: sample now");
+  }
+
+  function renderSignal(body) {
+    var acts = [];
+    /* The page is the only thing that asks for the sample, so a stale or empty
+       cache is refreshed on entry: nothing is fetched while nobody is looking. */
+    if (!sig || new Date().getTime() - sigAt > 20000) { fetchSignal(); }
+
+    var muxes = (sig && sig.muxes) || [];
+    var withData = 0, worst = null, last = 0, k;
+    for (k = 0; k < muxes.length; k++) {
+      var v = sigLive(muxes[k].freq) || muxes[k];
+      if (v.strength !== undefined && v.strength >= 0) {
+        withData++;
+        if (!worst || v.strength < worst.s) { worst = { s: v.strength, name: muxes[k].name }; }
+      }
+      if (muxes[k].at > last) { last = muxes[k].at; }
+    }
+
+    body.appendChild(lblRow("Multiplexes", "Sampler"));
+
+    var wrap = el("div", "rows");
+    for (k = 0; k < muxes.length; k++) {
+      var m = muxes[k], live = sigLive(m.freq);
+      var r = el("div", "sigrow");
+      var left = el("div", "sigk");
+      left.appendChild(el("div", "mono", (m.freq / 1000).toFixed(1) + " MHz"));
+      left.appendChild(el("div", "sub", m.name || ""));
+      r.appendChild(left);
+
+      var v = live || m;
+      var has = v && v.strength !== undefined && v.strength >= 0;
+      r.appendChild(sigBar(has ? v.strength : -1));
+      var val = el("div", "sigv");
+      val.appendChild(el("div", "mono", has ? (v.strength / 10).toFixed(0) + "%" : "\u2014"));
+      val.appendChild(el("div", "sub", has && v.quality >= 0 ? "q " + v.quality : ""));
+      r.appendChild(val);
+      if (live) { r.className = "sigrow live"; }
+      wrap.appendChild(r);
+    }
+    body.appendChild(wrap);
+
+    body.appendChild(lblRow("Operate", "Sampled"));
+    var ops = el("div", "cols");
+    var actcol = el("div", "actcol");
+    var a = actionRow("Sample now", "one sweep, ~1 s per mux", sweepNow);
+    actcol.appendChild(a);
+    ops.appendChild(actcol);
+    acts.push(a);
+
+    var card = el("div", "card");
+    card.appendChild(infoRow("Coverage", withData + " of " + muxes.length + " muxes"));
+    card.appendChild(infoRow("Weakest", worst ? (worst.s / 10).toFixed(0) + "% \u00b7 " + worst.name : "none yet"));
+    card.appendChild(infoRow("Last sweep", sigAge(last)));
+    card.appendChild(infoRow("Every", sig && sig.interval ? (sig.interval + " min \u00b7 on tuner " + ((sig && sig.tuner) || 4)) : "off"));
+    if (sig && sig.error) { card.appendChild(el("div", "dbgwarn", sig.error)); }
+    ops.appendChild(card);
+    body.appendChild(ops);
+    return acts;
+  }
+
   function buildMenu() {
     if (!menuBody) { return []; }
     var body = menuBody;
@@ -444,7 +574,7 @@
       ops.appendChild(bcard);
       body.appendChild(ops);
 
-    } else {
+    } else if (tabIdx === TABS.length - 1) {
       body.appendChild(el("div", "lbl", "Network"));
       var netRow = actionRow("Network", netSummary(), openNetwork);
       var ncard = el("div", "card");
@@ -486,6 +616,8 @@
       body.appendChild(ctl);
       acts.push(c1, c2, c3);
     }
+
+    if (tabIdx === 1) { acts = renderSignal(body); }
 
     if (menuSel >= acts.length) { menuSel = acts.length - 1; }
     if (menuSel < 0) { menuSel = 0; }

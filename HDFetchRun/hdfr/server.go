@@ -161,13 +161,27 @@ func serveHTTP(root string) error {
 	go guide.Loop()
 
 	hd := registerHdhr(mux, cmds, log, cfgPath, root, cfg.HTTPPort, guide)
+	// The reception canary samples through the pump, which hd already knows how
+	// to reach, so it is built here rather than inside the tuner.
+	sig := newSignalStore(hd, log, root)
+	go sig.Loop()
+	mux.HandleFunc("/api/signal", func(w http.ResponseWriter, r *http.Request) {
+		// Read-only apart from ?sweep=1, which is the menu's "Sample now" and
+		// only asks for a sweep the sampler would have run anyway.
+		if r.URL.Query().Get("sweep") != "" {
+			go sig.SweepNow()
+			writeJSON(w, map[string]any{"started": true})
+			return
+		}
+		writeJSON(w, sig.Snapshot())
+	})
 	// Network discovery (udp/65001 + SSDP) was removed 2026-12-03: TVH 4.3
 	// crashes on a discovery-only emulator because it calls libhdhomerun's
 	// getset /sys/model over TCP 65001 and dereferences the resulting NULL,
 	// Jellyfin ignores the reply, and the tuner is added by address anyway.
 	// See the hdhomerun-emulation skill for the protocol if it is revisited.
 
-	startUI(hd, log, started)
+	startUI(hd, log, started, sig)
 
 	mux.HandleFunc("/ui/", func(w http.ResponseWriter, r *http.Request) {
 		serveFile(root, "index.html", "text/html; charset=utf-8", w)

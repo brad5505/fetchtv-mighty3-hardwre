@@ -319,6 +319,11 @@ type recpumpSession struct {
 	Tuner int    `json:"tuner"`
 	Refs  int    `json:"refs"`
 	State string `json:"state"`
+	// Live signal sample from the pump's own session thread (0-1000), refreshed
+	// about once a second. Reported as -1 when the session is not locked.
+	Lock     int `json:"lock"`
+	Quality  int `json:"quality"`
+	Strength int `json:"strength"`
 	Subs  []struct {
 		Sid   int   `json:"sid"`
 		Bytes int64 `json:"bytes"`
@@ -395,6 +400,9 @@ func (h *hdhr) pumpInfo() []map[string]any {
 			"freq":     s.Freq,
 			"viewers":  len(s.Subs),
 			"channels": chans,
+			"lock":     s.Lock,
+			"quality":  s.Quality,
+			"strength": s.Strength,
 		})
 	}
 	return out

@@ -32,6 +32,17 @@
         border-radius:999px;padding:4px 12px;font-size:13px;font-weight:600}
   .live .dot{width:7px;height:7px;border-radius:50%;background:var(--accent)}
   .slots{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+  .srow{display:flex;align-items:center;gap:12px;padding:6px 0;border-bottom:1px solid #f1f4f7}
+  .srow .smhz{flex:1 1 0;min-width:0}
+  .srow .smhz b{font-family:Menlo,Consolas,monospace;font-size:13.5px}
+  .srow .smhz span{margin-left:8px;color:var(--dim);font-size:12.5px}
+  .srow .sbar{flex:2 1 0;min-width:0;height:8px;border-radius:4px;background:#f1f4f7;overflow:hidden}
+  .srow .sbar i{display:block;height:8px;border-radius:4px;background:#2fbf8f}
+  .srow.weak .sbar i{background:#e05353}
+  .srow.idle .sbar i{background:#c9d3da}
+  .srow .sval{width:84px;text-align:right;font-family:Menlo,Consolas,monospace;font-size:13px}
+  .srow .sval span{margin-left:6px;color:var(--dim);font-size:11.5px}
+  .srow .sage{width:96px;text-align:right;color:var(--dim);font-size:11.5px}
   .slot{background:#fafbfc;border:1px solid var(--line);border-radius:12px;padding:14px 16px}
   .slot .top{display:flex;justify-content:space-between;color:var(--dim);font-size:12.5px}
   .slot .num{font-size:26px;font-weight:700;letter-spacing:-.02em;margin:4px 0 2px}
@@ -147,6 +158,14 @@
   </div>
 
   <div class="card">
+    <h2>Reception</h2>
+    <div id="sigrows"></div>
+    <canvas id="sigchart" style="display:block;width:100%;height:112px;margin-top:10px"></canvas>
+    <div class="sub" id="sigspan">no samples yet</div>
+    <div class="sub" id="signote">sampled on an idle tuner</div>
+  </div>
+
+  <div class="card">
     <h2>Feeds</h2>
     <div class="links" id="links"></div>
   </div>
@@ -232,6 +251,143 @@ showTab(location.hash.slice(1)||'status');
 
 let S=null, pending={}, editorBuilt=false;
 
+
+/* ---------- reception (signal canary) -------------------------------------- */
+
+let SIG = null, SIGAT = 0;
+
+async function loadSignal(){
+  const go = location.hash.slice(1) || 'status';
+  if (go !== 'status') { return; }
+  try {
+    const r = await fetch('/api/ui/signal', {cache:'no-store'});
+    SIG = await r.json();
+    SIGAT = Date.now();
+  } catch(e) { return; }
+  renderSignal();
+}
+
+function sigAge(t){
+  if(!t){ return 'no sample yet'; }
+  const d = Math.floor(Date.now()/1000) - t;
+  if(d < 90){ return 'just now'; }
+  if(d < 5400){ return Math.round(d/60)+' min ago'; }
+  return Math.round(d/3600)+' h ago';
+}
+
+function renderSignal(){
+  const rows = document.getElementById('sigrows');
+  if(!rows || !SIG){ return; }
+  const muxes = SIG.muxes || [];
+  let html = '';
+  muxes.forEach(m=>{
+    const pct = (m.strength === undefined || m.strength < 0) ? null : Math.round(m.strength/10);
+    const cls = pct === null ? 'idle' : (pct < 40 ? 'weak' : 'good');
+    const bar = '<div class="sbar"><i style="width:'+(pct===null?0:Math.min(100,pct))+'%"></i></div>';
+    html += '<div class="srow '+cls+'">'+
+      '<div class="smhz"><b>'+(m.freq/1000).toFixed(1)+' MHz</b><span>'+esc(m.name||'')+'</span></div>'+
+      bar+
+      '<div class="sval">'+(pct===null?'—':pct+'%')+'<span>'+(m.quality>=0?('q '+m.quality):'')+'</span></div>'+
+      '<div class="sage">'+(pct===null?'no lock':sigAge(m.at))+'</div>'+
+      '</div>';
+  });
+  rows.innerHTML = html;
+  let last = 0;
+  muxes.forEach(m=>{ if(m.at > last){ last = m.at; } });
+  document.getElementById('signote').textContent =
+    (SIG.enabled ? ('every '+SIG.interval+' min · tuner module '+SIG.tuner+' · last sweep '+sigAge(last)) : 'sampler off')
+    + (SIG.error ? (' · '+SIG.error) : '');
+  drawSignal();
+}
+
+function sigSpan(sec){
+  if(sec >= 23.5*3600){ return 'last 24 h'; }
+  const h = Math.floor(sec/3600), m = Math.round((sec%3600)/60);
+  if(h < 1){ return 'last '+Math.max(1,m)+' min'; }
+  return 'last '+h+' h'+(m ? ' '+m+' min' : '');
+}
+
+function drawSignal(){
+  const c = document.getElementById('sigchart');
+  if(!c || !SIG){ return; }
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth || 600, H = 112, TOP = 15;
+  c.width = Math.round(W*dpr); c.height = Math.round(H*dpr);
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,W,H);
+
+  const hist = SIG.history || [];
+  const now = Math.floor(Date.now()/1000);
+  /* Span the samples, not a fixed day: after one sweep a 24 h window puts every
+     point in a 1% sliver at the right edge, which reads as an empty chart. */
+  let oldest = now;
+  hist.forEach(h=>{ if(h.t < oldest){ oldest = h.t; } });
+  const from = Math.max(oldest, now-24*3600);
+  const span = Math.max(1, now-from);
+  const freqs = [];
+  hist.forEach(h=>{ if(!freqs.includes(h.freq)){ freqs.push(h.freq); } });
+  freqs.sort();
+
+  const legend = document.getElementById('sigspan');
+  if(legend){
+    legend.textContent = hist.length
+      ? ('showing '+sigSpan(now-from))
+      : 'no samples yet';
+  }
+
+  // The plot area sits below the legend so the labels never cross a line.
+  const top = TOP, bottom = H-2;
+  const at = p => Math.max(0, Math.min(W, (p.t-from)/span*W));
+  const yOf = v => bottom - Math.max(0, Math.min(1000, v))/1000*(bottom-top);
+
+  // grid: the base and the 40% weak line give a dip something to be read against
+  ctx.strokeStyle = '#1e262f'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0,bottom); ctx.lineTo(W,bottom); ctx.stroke();
+  ctx.setLineDash([3,3]);
+  ctx.beginPath(); ctx.moveTo(0,yOf(400)); ctx.lineTo(W,yOf(400)); ctx.stroke();
+  ctx.setLineDash([]);
+
+  const colors = ['#57d9a3','#5b9cf6','#e9c46a','#ef5b5b','#b07be0','#7ee0c2','#f4a261'];
+  freqs.forEach((f,i)=>{
+    /* History entries carry s/q (muxSample), the current rows carry
+       strength/quality: accept either so the chart cannot silently plot
+       nothing again. */
+    const val = v => v.s !== undefined ? v.s : v.strength;
+    const pts = hist.filter(h=>h.freq===f && val(h) !== undefined && val(h) >= 0);
+    if(!pts.length){ return; }
+    const colour = colors[i%colors.length];
+    ctx.strokeStyle = colour; ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    let started = false;
+    pts.forEach(p=>{
+      const x = at(p), y = yOf(val(p));
+      if(!started){ ctx.moveTo(x,y); started = true; } else { ctx.lineTo(x,y); }
+    });
+    ctx.stroke();
+    if(pts.length < 3){
+      // Too few samples to read as a line yet: show them as points instead of
+      // a nearly invisible fragment.
+      ctx.fillStyle = colour;
+      pts.forEach(p=>{
+        ctx.beginPath();
+        ctx.arc(at(p), yOf(val(p)), 2.2, 0, Math.PI*2);
+        ctx.fill();
+      });
+    }
+  });
+
+  // Legend in the gutter above the plot: one label per line, in its colour.
+  ctx.font = '10px Menlo, Consolas, monospace';
+  let x = 2;
+  freqs.forEach((f,i)=>{
+    ctx.fillStyle = colors[i%colors.length];
+    const label = (f/1000).toFixed(1);
+    ctx.fillText(label, x, 9);
+    x += ctx.measureText(label).width + 12;
+  });
+}
+
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function hms(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
   return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(x).padStart(2,'0');}
@@ -242,6 +398,7 @@ async function load(){
     S=await r.json();
   }catch(e){ document.getElementById('engine').textContent='daemon unreachable'; return; }
   renderStatus();
+  if(Date.now() - SIGAT > 20000){ loadSignal(); }
   if(!editorBuilt) buildEditor();
 }
 
