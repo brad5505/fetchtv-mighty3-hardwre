@@ -275,6 +275,84 @@ static int tuner_probe(unsigned freq_khz, unsigned bw, int index) {
     return locked ? 0 : 1;
 }
 
+/* ---- signal: probe DTV_frontend_GetQuality / GetStrength ------------------- */
+
+/* Both getters resolve from libzebra but the pump never calls them and no
+ * headers ship, so neither the signature nor the scale is known. Each
+ * plausible shape is selectable, so a wrong guess crashes one run of this
+ * subcommand instead of the serving binary: 0 f(module), 1 f(module,int*),
+ * 2 f(index), 3 f(index,int*). */
+
+static int signal_probe(unsigned freq_khz, unsigned bw, int index,
+                         unsigned secs, int shape) {
+    int (*init)(void) = NULL;
+    unsigned *(*module)(int) = NULL;
+    int (*tune)(void *) = NULL;
+    int (*lock)(void *) = NULL;
+    void *pq = sym("DTV_frontend_GetQuality");
+    void *ps = sym("DTV_frontend_GetStrength");
+    *(void **)(&init)   = sym("DTV_frontend_init");
+    *(void **)(&module) = sym("DTV_frontend_GetTunerModule");
+    *(void **)(&tune)   = sym("DTV_frontend_Tune");
+    *(void **)(&lock)   = sym("DTV_frontend_GetLockStatus");
+    if (!init || !module || !tune || !lock) return 20;
+    printf("GETTERS quality=%p strength=%p shape=%d\n", pq, ps, shape);
+    if (!pq || !ps) { printf("HDPUMP_SIGNAL_RESULT FAIL missing-getters\n"); return 1; }
+
+    alarm(30);
+    int rc = init();
+    alarm(0);
+    printf("DTV_frontend_init -> %d\n", rc);
+    if (rc) return 1;
+
+    unsigned *m = module(index);
+    if (!m) { printf("MODULE %d NULL\n", index); return 1; }
+    m[FE_FREQ / 4] = freq_khz;
+    m[FE_BW / 4] = bw;
+    printf("TUNE module=%d freq=%u bw=%u\n", index, freq_khz, bw);
+    alarm(20);
+    rc = tune(m);
+    alarm(0);
+    printf("DTV_frontend_Tune -> %d\n", rc);
+
+    int locked = 0;
+    for (int i = 0; i < 8 && !locked; i++) {
+        int v = lock(m);
+        printf("  lock[%d] -> %d\n", i, v);
+        if (v == 1) locked = 1;
+        else if (v < 0) break;
+        usleep(300000);
+    }
+    if (!locked) { printf("HDPUMP_SIGNAL_RESULT FAIL no-lock\n"); return 1; }
+
+    for (unsigned t = 0; t < secs; t++) {
+        int l = lock(m), q = -1, s = -1, qrc = 0, src = 0;
+        if (shape == 0) {
+            int (*gq)(void *) = NULL, (*gs)(void *) = NULL;
+            *(void **)(&gq) = pq; *(void **)(&gs) = ps;
+            q = gq(m); s = gs(m);
+        } else if (shape == 1) {
+            int (*gq)(void *, int *) = NULL, (*gs)(void *, int *) = NULL;
+            *(void **)(&gq) = pq; *(void **)(&gs) = ps;
+            qrc = gq(m, &q); src = gs(m, &s);
+        } else if (shape == 2) {
+            int (*gq)(int) = NULL, (*gs)(int) = NULL;
+            *(void **)(&gq) = pq; *(void **)(&gs) = ps;
+            q = gq(index); s = gs(index);
+        } else {
+            int (*gq)(int, int *) = NULL, (*gs)(int, int *) = NULL;
+            *(void **)(&gq) = pq; *(void **)(&gs) = ps;
+            qrc = gq(index, &q); src = gs(index, &s);
+        }
+        printf("t=%u lock=%d quality=%d strength=%d qrc=%d src=%d\n",
+               t, l, q, s, qrc, src);
+        usleep(500000);
+    }
+    printf("HDPUMP_SIGNAL_RESULT PASS shape=%d\n", shape);
+    fflush(NULL);
+    return 0;
+}
+
 /* ---- R2: pull TS out of the recpump and validate it ------------------------ */
 
 typedef unsigned U;
@@ -469,6 +547,11 @@ struct session {
     unsigned long long bytes;
     unsigned pids[96];          /* what the pump was told to open (diagnostics) */
     int np;
+    /* Signal sample, refreshed by the session thread about once a second.
+     * Kept here so /status never touches the frontend: a register read in the
+     * HTTP handler would block every status poll behind the demodulator. */
+    void *module;
+    int sig_lock, sig_quality, sig_strength;
 };
 
 static struct session *sessions[MAX_SESSIONS];
@@ -483,6 +566,7 @@ static struct {
     int (*get_settings)(void *, void *), (*set_settings)(void *, const void *);
     int (*start)(void *);
     void (*stop)(void *), (*remove_all)(void *);
+    int (*quality)(void *), (*strength)(void *);
     int (*pid_close)(void *);
     void (*pump_close)(void *);
     int (*get_data)(void *, const void **, U *);
@@ -820,6 +904,10 @@ static int resolve_vendor(void) {
     RV(module, "DTV_frontend_GetTunerModule");
     RV(tune, "DTV_frontend_Tune");
     RV(lock, "DTV_frontend_GetLockStatus");
+    /* Optional: present on this firmware (verified 2026-12-13, values 0-1000),
+     * absent or inert on a sibling SDK must not stop the pump from serving. */
+    *(void **)(&V.quality)  = sym("DTV_frontend_GetQuality");
+    *(void **)(&V.strength) = sym("DTV_frontend_GetStrength");
     RV(connect, "DTV_frontend_ConnectParserBand");
     RV(pump_open, "NEXUS_Recpump_Open");
     RV(get_settings, "NEXUS_Recpump_GetSettings");
@@ -996,6 +1084,10 @@ static void *session_thread(void *arg) {
 
     unsigned char carry[188];
     unsigned chave = 0;
+    s->module = m;
+    s->sig_lock = 1;
+    s->sig_quality = -1;
+    s->sig_strength = -1;
     pthread_mutex_lock(&s->mu); s->state = 2; pthread_mutex_unlock(&s->mu);
     fprintf(stderr, "SESSION_LIVE freq=%u bw=%u tuner=%d pids=%u\n",
             s->freq, s->bw, s->index, np);
@@ -1005,6 +1097,7 @@ static void *session_thread(void *arg) {
      * stolen frontend, dead pump) and the session must fail instead of holding
      * the slot and the refcount forever. */
     long long last_data = now_ms();
+    long long sig_at = 0;
     long long beat = 0;
     unsigned long long beat_bytes = 0;
     while (!s->stop) {
@@ -1022,6 +1115,16 @@ static void *session_thread(void *arg) {
         }
         last_data = now_ms();
         if (!buf || got > 1024 * 1024) break;
+        if (last_data - sig_at >= 1000) {
+            /* Read-only register sample next to the tune path, never in the
+             * status handler. Lock is the gate: quality/strength are only
+             * meaningful while locked, so they are reported as -1 otherwise. */
+            sig_at = last_data;
+            int lk = V.lock(m);
+            s->sig_lock = lk;
+            if (lk == 1 && V.quality)  s->sig_quality  = V.quality(m);
+            if (lk == 1 && V.strength) s->sig_strength = V.strength(m);
+        }
         const unsigned char *p = buf;
         s->bytes += got;
         {
@@ -1131,9 +1234,11 @@ static void send_status(int fd) {
         if (!s) continue;
         at += snprintf(b + at, sizeof b - at,
                        "%s{\"freq\":%u,\"bw\":%u,\"tuner\":%d,\"refs\":%d,"
-                       "\"state\":\"%s\",\"pid_limit\":%d,\"subs\":[",
+                       "\"state\":\"%s\",\"lock\":%d,\"quality\":%d,\"strength\":%d,"
+                       "\"pid_limit\":%d,\"subs\":[",
                        at > 18 ? "," : "", s->freq, s->bw, s->index, s->refs,
                        s->state == 2 ? "live" : s->state == 3 ? "failed" : "tuning",
+                       s->sig_lock, s->sig_quality, s->sig_strength,
                        s->pid_limit);
         for (int k = 0; k < s->nsubs && at < (int)sizeof b - 120; k++) {
             struct sub *sb = s->subs[k];
@@ -1160,6 +1265,79 @@ static void send_status(int fd) {
     send(fd, b, (size_t)at, MSG_NOSIGNAL);
 }
 
+/* ---- signal sweep -------------------------------------------------------- */
+
+/* A sweep must run *inside* this process: a second process blocks in
+ * DTV_frontend_init while --serve is up (measured 2026-12-13), because the
+ * vendor frontend stack is initialised once per process. Module 1 belongs to
+ * the vendor's own live view (see MAX_SESSIONS), so sweeps use a session tuner
+ * slot and refuse while a stream holds it. */
+static pthread_mutex_t probe_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void probe_signal(int fd, unsigned freq, unsigned bw, unsigned index) {
+    char b[512];
+    int at;
+    if (!V.module || !V.tune || !V.lock) {
+        const char *m = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\n\r\nvendor incomplete\n";
+        send(fd, m, strlen(m), MSG_NOSIGNAL);
+        return;
+    }
+    /* One sweep at a time: two would tune the same module out from under each
+     * other and each report the other's frequency. */
+    if (pthread_mutex_trylock(&probe_mu)) {
+        const char *m = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 12\r\n\r\nsweep busy\n\n";
+        send(fd, m, strlen(m), MSG_NOSIGNAL);
+        return;
+    }
+    int busy = 0;
+    pthread_mutex_lock(&reg_mu);
+    for (int i = 0; i < MAX_SESSIONS; i++)
+        if (sessions[i] && sessions[i]->index == (int)index) busy = 1;
+    pthread_mutex_unlock(&reg_mu);
+    if (busy) {
+        pthread_mutex_unlock(&probe_mu);
+        const char *m = "HTTP/1.1 409 Conflict\r\nContent-Length: 13\r\n\r\ntuner in use\n\n";
+        send(fd, m, strlen(m), MSG_NOSIGNAL);
+        return;
+    }
+
+    unsigned *m = V.module((int)index);
+    int lock = -1, quality = -1, strength = -1;
+    if (m) {
+        m[FE_FREQ / 4] = freq;
+        m[FE_BW / 4] = bw;
+        if (!V.tune(m)) {
+            for (int i = 0; i < 8 && lock != 1; i++) {
+                lock = V.lock(m);
+                if (lock < 0) break;
+                if (lock != 1) usleep(250000);
+            }
+            if (lock == 1) {
+                /* Three reads, keep the best of each: the first can land while
+                 * the demodulator is still settling (seen as 985 -> 1000). */
+                for (int i = 0; i < 3; i++) {
+                    int q = V.quality ? V.quality(m) : -1;
+                    int s = V.strength ? V.strength(m) : -1;
+                    if (q > quality) quality = q;
+                    if (s > strength) strength = s;
+                    usleep(200000);
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&probe_mu);
+    at = snprintf(b, sizeof b,
+                  "{\"index\":%u,\"freq\":%u,\"bw\":%u,\"lock\":%d,"
+                  "\"quality\":%d,\"strength\":%d}\n",
+                  index, freq, bw, lock, quality, strength);
+    char hdr[256];
+    int hn = snprintf(hdr, sizeof hdr,
+                      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                      "Content-Length: %d\r\nConnection: close\r\n\r\n", at);
+    send(fd, hdr, (size_t)hn, MSG_NOSIGNAL);
+    send(fd, b, (size_t)at, MSG_NOSIGNAL);
+}
+
 static void http_client(int fd) {
     char req[1024];
     ssize_t n = recv(fd, req, sizeof req - 1, 0);
@@ -1172,6 +1350,20 @@ static void http_client(int fd) {
     if (e) *e = 0;
 
     if (!strncmp(path, "/status", 7)) { send_status(fd); close(fd); return; }
+
+    unsigned pfreq = 0, pbw = 0, pindex = 4;
+    if (!strncmp(path, "/probe", 6)) {
+        if (sscanf(path, "/probe/%u/%u/%u", &pfreq, &pbw, &pindex) < 2 ||
+            !pfreq || (pbw != 6 && pbw != 7 && pbw != 8) || pindex < 2 || pindex > 4) {
+            const char *m = "HTTP/1.1 400 Bad Request\r\nContent-Length: 12\r\n\r\nbad request\n";
+            send(fd, m, strlen(m), MSG_NOSIGNAL);
+            close(fd);
+            return;
+        }
+        probe_signal(fd, pfreq, pbw, pindex);
+        close(fd);
+        return;
+    }
 
     unsigned freq = 0, bw = 0, sid = 0;
     int mux = 0;
@@ -1312,10 +1504,11 @@ int main(int argc, char **argv) {
         return 0;
     if (strcmp(mode, "--symbols") && strcmp(mode, "--probe-frontends") &&
         strcmp(mode, "--tuner-probe") && strcmp(mode, "--capture") &&
-        strcmp(mode, "--serve")) {
+        strcmp(mode, "--signal") && strcmp(mode, "--serve")) {
         fprintf(stderr, "usage: hdpump [--version|--symbols|--probe-frontends"
                         "|--tuner-probe [freq_khz [bw_mhz [index]]]"
                         "|--capture freq_khz bw_mhz seconds outfile [index]"
+                        "|--signal freq_khz bw_mhz index seconds shape"
                         "|--serve [port]]\n");
         return 64;
     }
@@ -1328,6 +1521,24 @@ int main(int argc, char **argv) {
     preload_globals();
     open_global("/home/hybroad/lib/libzebra.so");
     if (failures) { printf("\nHDPUMP_LOAD_RESULT FAIL (libraries)\n"); return 1; }
+
+    if (!strcmp(mode, "--signal")) {
+        if (argc < 7) {
+            fprintf(stderr, "--signal freq_khz bw_mhz index seconds shape\n");
+            return 64;
+        }
+        unsigned freq = (unsigned)strtoul(argv[2], NULL, 10);
+        unsigned bw   = (unsigned)strtoul(argv[3], NULL, 10);
+        int index     = (int)strtol(argv[4], NULL, 10);
+        unsigned secs = (unsigned)strtoul(argv[5], NULL, 10);
+        int shape     = (int)strtol(argv[6], NULL, 10);
+        int jr = nx_join("hdpump-signal");
+        printf("NXCLIENT_JOIN %s (status=%d)\n", jr ? "FAILED" : "OK", jr);
+        if (jr) return 3;
+        int rc4 = signal_probe(freq, bw, index, secs, shape);
+        fflush(NULL);
+        return rc4;
+    }
 
     if (!strcmp(mode, "--serve")) {
         unsigned port = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 9990;
