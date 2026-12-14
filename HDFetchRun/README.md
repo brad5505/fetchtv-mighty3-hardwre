@@ -49,24 +49,12 @@ native recording, time-shift, third-party app support etc has not been implement
 * **Six libraries copied off your own device.** They are proprietary and are not distributed here;
   `vendor/README.md` says exactly which files and where to find them.
 
-## Build
+## Fresh Install?
+Download the latest [Release Bundle](https://github.com/fetchtv-info/fetchtv-mighty3-hardwre/releases), then use the [Windows Installer](https://github.com/fetchtv-info/HDFetchRun).
 
-```sh
-# 1. put the vendor libraries in place (see vendor/README.md)
-cp /path/to/from/device/* vendor/
+or if you prefer a 'hands on' approach, follow the [Build instructions](/HDFetchRun/BUILDING.md).
 
-# 2. build and verify everything
-python3 build.py
-```
-
-That produces a deployable tree in `build/`:
-
-    build/hdfr/      hdfrd, the web page, assets and the boot scripts
-    build/recpump/   hdpump, the tuner sidecar
-
-Full instructions, including installing onto the box: **[BUILDING.md](BUILDING.md)**.
-
-Windows users run `.\build.ps1`, which does the same thing inside WSL2.
+Updates can be applied using the web interface. The installer is only needed for the initial install.
 
 ## How it fits together
 
@@ -121,17 +109,6 @@ A firmware update restores the stock file, so re-run the installer -- or just th
    `hdfrd -serve` with `setsid`.
 3. Otherwise it puts `homepage_url` back to the stock offline page and boots stock.
 4. It always ends with `exec .../nxserver.real`.
-
-## Install / uninstall
-
-
-**Got root?**
-
-You will need root on the set top box already - refer to the Network Inject or UART instructions in [tools](/tools).
-
-Refer to [BUILDING.md](/BUILDING.md) for details on building and installing.
-
-
 
 ## Logs
 
