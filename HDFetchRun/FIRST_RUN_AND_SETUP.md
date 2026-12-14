@@ -59,3 +59,15 @@ You should disable all radio services - HDFR is not optimised for radio.
 
 ![LCN Editor](https://github.com/fetchtv-info/fetchtv-mighty3-hardwre/blob/main/HDFetchRun/images/HDFetchRun_LCN_Editor.png)
 
+
+## Apply Software Updates / New Versions
+
+Easiest way? Get the latest release bundle, and use the Software tab in the web UI.
+
+![Software Updates](https://github.com/fetchtv-info/fetchtv-mighty3-hardwre/blob/main/HDFetchRun/images/HDFetchRun_SoftwareUpdate.png)
+
+Or, build the update yourself, then use the hdfrctl.py utility in [tools](HDFetchRun/tools):
+```sh
+python3 hdfrctl.py --host 10.1.2.3
+```
+This is menu driven, simply stage the update bundle, then install. It will update in place.
